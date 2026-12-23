@@ -16,6 +16,9 @@
     { "binding": "USAGE", "database_name": "flux-usage", "database_id": "e831b7f9-66ae-4b11-ba5c-db40dfbef63e" }
   ],
 
+  // Copies made for pull requests get no database, model or key: they only show that the code builds and starts.
+  "previews": {},
+
   // Import the UI as a plain string
   "rules": [{ "type": "Text", "globs": ["**/*.html"], "fallthrough": true }]
 }
