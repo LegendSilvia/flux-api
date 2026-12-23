@@ -24,6 +24,7 @@ Every `POST /generate` needs:
 | GET | `/usage` | Today's neurons and this month's Images transformations vs. the caps |
 | POST | `/generate` | Make an image |
 | GET | `/` | Web playground |
+| POST | `/mcp` | MCP server, see below |
 
 ## POST /generate
 
@@ -123,6 +124,43 @@ const data = await res.json();
 if (!res.ok) throw new Error(data.error);
 // data.image is base64 PNG
 ```
+
+## MCP server (Claude chats, Projects and Claude Code)
+
+`POST /mcp` offers the same generator as MCP tools, with the same daily budget:
+
+| Tool | What it does |
+|---|---|
+| `generate_image` | Same fields as `POST /generate`. Returns the image and a link to the full-size file |
+| `list_options` | Scenarios, their defaults and cost, and styles |
+| `get_usage` | Budget used today and roughly how many images are left |
+
+Claude cuts tool results off at about 150,000 characters, so a bigger image comes back as a WebP preview of up to 768 px (one Images transformation). The full-size file is at `full_size_url` for 24 hours. Anyone with that link can open the file; the link can't be guessed.
+
+### Connect
+
+The URL is `https://flux-playground.<your-subdomain>.workers.dev/mcp`. There is no key to paste.
+
+- **claude.ai:** Customize > Connectors > Add custom connector, paste the URL, then Connect. Projects and claude.ai chats share it.
+- **Claude Code:** `claude mcp add --transport http --scope user flux <URL>`, then `claude mcp login flux`.
+
+Both open an approval page behind the owner's Cloudflare Access login. A sign-in lasts until it goes unused for 30 days.
+
+### How the sign-in works
+
+The Worker is its own small OAuth server (`src/oauth.js`), with its state in the `flux-usage` D1 database. It uses no KV. Cloudflare Access protects only `/oauth/authorize`, where a person approves an app; the Worker checks the Access token there itself. Sign-ins can only be sent to Claude's callback or to an app on the person's own computer. `x-access-key` does not open `/mcp`, and an MCP sign-in does not open `/generate`.
+
+### One-time setup
+
+Pushing to the default branch deploys through Workers Builds, so do this before merging. Until it is done, `/mcp` refuses everyone and the rest works as before.
+
+1. Create the tables: `npm run db:migrate`
+2. In Zero Trust, add a self-hosted Access application for the path `flux-playground.<your-subdomain>.workers.dev/oauth/authorize` only, with an Allow policy for the owner's email.
+3. Store its two identifiers on the Worker, as secrets so they stay out of this repo:
+   - `npx wrangler secret put ACCESS_TEAM_DOMAIN` (`<team>.cloudflareaccess.com`)
+   - `npx wrangler secret put ACCESS_AUD` (the application's audience tag)
+
+To sign every app out: `npx wrangler d1 execute flux-usage --remote --command "DELETE FROM oauth_tokens"`
 
 ## Instructions for an AI agent
 
