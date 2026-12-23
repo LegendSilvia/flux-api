@@ -1,4 +1,6 @@
 import PAGE from "./page.html";
+import { handleMcp, serveImage } from "./mcp.js";
+import { handleOAuth } from "./oauth.js";
 
 /**
  * FLUX image API on Cloudflare Workers AI, built to be called by people (the UI at /) or by AI agents.
@@ -16,6 +18,8 @@ import PAGE from "./page.html";
  *                      ref          reference image (file field, or base64 / data URL in JSON); required by `edit`
  *                    returns JSON { image (base64), mime, model, scenario, style, width, height, transparent,
  *                                   prompt, estimated_neurons, ms, notes?, warning? }
+ * POST /mcp       -> the same as an MCP server for Claude (mcp.js), with its own sign-in (oauth.js, /oauth/*)
+ * GET  /i/<id>    -> full-size file of an image made through /mcp, for 24 hours
  *
  * Model is locked to FLUX.2 [klein] 4B (fixed 4 steps) to keep cost predictable; `model` and `steps`
  * from callers are ignored and reported in `notes`.
@@ -217,7 +221,12 @@ const buildPrompt = (raw, scenario, style, transparent) => {
   return prompt;
 };
 
-const base64ToBytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+const base64ToBytes = (b64) => {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+};
 
 const bytesToBase64 = (bytes) => {
   let bin = "";
@@ -241,10 +250,33 @@ async function shrinkRef(env, blob) {
   return output.response().blob();
 }
 
+// A small WebP for places that can't take the full file. Null when the Images budget is used up or it fails.
+async function previewImage(env, b64) {
+  const { images: period } = periods();
+  if ((await reserve(env, period, 1, limits(env).images)) === null) return null;
+  try {
+    const output = await env.IMAGES.input(new Blob([base64ToBytes(b64)]).stream())
+      .transform({ width: 768, height: 768, fit: "scale-down" })
+      .output({ format: "image/webp", quality: 75 });
+    return bytesToBase64(new Uint8Array(await output.response().arrayBuffer()));
+  } catch (err) {
+    console.error("Preview failed", err);
+    await refund(env, period, 1);
+    return null;
+  }
+}
+
 const sniffMime = (b64) => {
   if (b64.startsWith("iVBOR")) return "image/png";
   if (b64.startsWith("UklGR")) return "image/webp";
   return "image/jpeg";
+};
+
+// Base64 or data URL -> Blob
+const refFromBase64 = (value) => {
+  const b64 = value.replace(/^data:[^,]*,/, "");
+  if (b64.length > (MAX_REF_BYTES * 4) / 3) throw new Error("ref is larger than 10 MB.");
+  return new Blob([base64ToBytes(b64)]);
 };
 
 // Accept multipart/form-data (UI, curl -F) or application/json (agents). Returns { get, ref }.
@@ -253,12 +285,7 @@ async function readInput(request) {
   if (type.includes("application/json")) {
     const body = await request.json();
     if (!body || typeof body !== "object") throw new Error("JSON body must be an object.");
-    let ref = null;
-    if (typeof body.ref === "string" && body.ref) {
-      const b64 = body.ref.replace(/^data:[^,]*,/, "");
-      if (b64.length > (MAX_REF_BYTES * 4) / 3) throw new Error("ref is larger than 10 MB.");
-      ref = new Blob([base64ToBytes(b64)]);
-    }
+    const ref = typeof body.ref === "string" && body.ref ? refFromBase64(body.ref) : null;
     return { get: (k) => body[k] ?? null, ref };
   }
   const form = await request.formData();
@@ -329,27 +356,35 @@ async function generate(request, env) {
   } catch (err) {
     return json({ error: `Could not read request: ${err?.message || err}. Send JSON or multipart/form-data.` }, 400);
   }
+  const { status, data } = await createImage(input, env);
+  return json(data, status);
+}
+
+const answer = (data, status = 200) => ({ data, status });
+
+// Shared by /generate and /mcp: checks the fields, reserves the budget, runs the model. Callers check who is asking.
+async function createImage(input, env) {
   const { get } = input;
   let ref = input.ref;
 
   const rawPrompt = String(get("prompt") || "").trim();
-  if (!rawPrompt) return json({ error: "prompt is required." }, 400);
-  if (rawPrompt.length > 2048) return json({ error: "prompt is longer than 2048 characters." }, 400);
+  if (!rawPrompt) return answer({ error: "prompt is required." }, 400);
+  if (rawPrompt.length > 2048) return answer({ error: "prompt is longer than 2048 characters." }, 400);
 
   const scenarioKey = String(get("scenario") || "custom");
   const scenario = SCENARIOS[scenarioKey];
   if (!scenario) {
-    return json({ error: `Unknown scenario "${scenarioKey}". Use one of: ${Object.keys(SCENARIOS).join(", ")}.` }, 400);
+    return answer({ error: `Unknown scenario "${scenarioKey}". Use one of: ${Object.keys(SCENARIOS).join(", ")}.` }, 400);
   }
   const styleKey = String(get("style") || "none");
   const style = STYLES[styleKey];
   if (!style) {
-    return json({ error: `Unknown style "${styleKey}". Use one of: ${Object.keys(STYLES).join(", ")}.` }, 400);
+    return answer({ error: `Unknown style "${styleKey}". Use one of: ${Object.keys(STYLES).join(", ")}.` }, 400);
   }
   if (scenario.requiresRef && !ref) {
-    return json({ error: `Scenario "${scenarioKey}" needs a reference image in \`ref\`.` }, 400);
+    return answer({ error: `Scenario "${scenarioKey}" needs a reference image in \`ref\`.` }, 400);
   }
-  if (ref && ref.size > MAX_REF_BYTES) return json({ error: "ref is larger than 10 MB." }, 400);
+  if (ref && ref.size > MAX_REF_BYTES) return answer({ error: "ref is larger than 10 MB." }, 400);
 
   const notes = [];
   const askedModel = get("model");
@@ -374,25 +409,25 @@ async function generate(request, env) {
     try {
       info = await env.IMAGES.info(ref.stream());
     } catch (err) {
-      return json({ error: `ref is not a readable image: ${err?.message || err}` }, 400);
+      return answer({ error: `ref is not a readable image: ${err?.message || err}` }, 400);
     }
     if (info.width >= 512 || info.height >= 512) {
       if ((await reserve(env, p.images, 1, lim.images)) === null) {
-        return json({ error: "ref must be under 512x512: the monthly Images budget for resizing is used up." }, 400);
+        return answer({ error: "ref must be under 512x512: the monthly Images budget for resizing is used up." }, 400);
       }
       try {
         ref = await shrinkRef(env, ref);
         notes.push(`ref was downscaled from ${info.width}x${info.height} to fit 496 px.`);
       } catch (err) {
         await refund(env, p.images, 1);
-        return json({ error: `Could not downscale ref; send one under 512x512. (${err?.message || err})` }, 400);
+        return answer({ error: `Could not downscale ref; send one under 512x512. (${err?.message || err})` }, 400);
       }
     }
   }
 
   const neurons = MODEL.cost({ w, h, ref: Boolean(ref) });
   if ((await reserve(env, p.neurons, neurons, lim.neurons)) === null) {
-    return json(
+    return answer(
       {
         error: `Daily Workers AI budget reached: this request needs ~${neurons} neurons. Resets at 00:00 UTC.`,
         estimated_neurons: neurons,
@@ -424,7 +459,7 @@ async function generate(request, env) {
     const message = String(err?.message || err);
     // Cloudflare's own free-allocation limit (3036 / 4006): tell callers to stop, not retry.
     if (/\b(3036|4006)\b|free allocation/i.test(message)) {
-      return json(
+      return answer(
         {
           error: `Cloudflare's daily Workers AI free allocation is used up for this account. Resets at 00:00 UTC. (${message})`,
           usage: await readUsage(env),
@@ -432,11 +467,11 @@ async function generate(request, env) {
         429,
       );
     }
-    return json({ error: `Model call failed: ${message}` }, 502);
+    return answer({ error: `Model call failed: ${message}` }, 502);
   }
 
   const image = result?.image;
-  if (!image) return json({ error: "Model returned no image.", raw: result }, 502);
+  if (!image) return answer({ error: "Model returned no image.", raw: result }, 502);
 
   const meta = {
     model: MODEL.key,
@@ -457,7 +492,7 @@ async function generate(request, env) {
       try {
         const cutout = await removeBackground(env, image);
         meta.transparent = true;
-        return json({ image: cutout, mime: "image/png", ...meta, ms: Date.now() - started });
+        return answer({ image: cutout, mime: "image/png", ...meta, ms: Date.now() - started });
       } catch (err) {
         console.error("Background removal failed", err);
         await refund(env, p.images, 1);
@@ -466,7 +501,7 @@ async function generate(request, env) {
     }
   }
 
-  return json({ image, mime: sniffMime(image), ...meta, ms: Date.now() - started });
+  return answer({ image, mime: sniffMime(image), ...meta, ms: Date.now() - started });
 }
 
 export default {
@@ -494,6 +529,16 @@ export default {
       return generate(request, env);
     }
 
-    return json({ error: "Not found" }, 404);
+    if (pathname === "/mcp") {
+      return handleMcp(request, env, {
+        MODEL, SCENARIOS, STYLES, apiDescription, createImage, previewImage, readUsage, refFromBase64,
+      });
+    }
+
+    if (request.method === "GET" && pathname.startsWith("/i/") && env.USAGE) {
+      return serveImage(pathname, env, base64ToBytes);
+    }
+
+    return (await handleOAuth(request, env)) ?? json({ error: "Not found" }, 404);
   },
 };
